@@ -18,6 +18,7 @@ import (
 
 	validatorcache "github.com/pb33f/libopenapi-validator/cache"
 	"github.com/pb33f/libopenapi-validator/content"
+	"github.com/pb33f/libopenapi-validator/internal/decodememo"
 	"github.com/pb33f/libopenapi-validator/radix"
 )
 
@@ -767,4 +768,22 @@ func TestWithExistingOpts_PathTreeFields(t *testing.T) {
 
 	assert.True(t, opts.IsPathTreeDisabled())
 	assert.Nil(t, opts.PathTree)
+}
+
+func TestValidationOptions_ReleaseDropsResourceDecodeMemo(t *testing.T) {
+	options := NewValidationOptions()
+	options.ResourceDecodeMemo = decodememo.New()
+
+	options.Release()
+
+	assert.Nil(t, options.ResourceDecodeMemo, "Release must not keep decoded documents reachable")
+}
+
+func TestValidationOptions_ResourceDecodeMemoNotInheritedOrDefaulted(t *testing.T) {
+	assert.Nil(t, NewValidationOptions().ResourceDecodeMemo, "the memo is only installed while warming")
+
+	original := NewValidationOptions()
+	original.ResourceDecodeMemo = decodememo.New()
+	derived := NewValidationOptions(WithExistingOpts(original))
+	assert.Nil(t, derived.ResourceDecodeMemo, "child validators must not keep decoded documents alive")
 }

@@ -4,16 +4,21 @@
 package helpers
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"testing"
 	"unicode"
 
+	"github.com/pb33f/go-yaml"
+	"github.com/pb33f/jsonschema/v6"
 	"github.com/pb33f/testify/assert"
 	"github.com/pb33f/testify/require"
 
 	"github.com/pb33f/libopenapi-validator/config"
+	"github.com/pb33f/libopenapi-validator/internal/decodememo"
 )
 
 // A few simple JSON Schemas
@@ -1029,4 +1034,459 @@ func TestNewCompiledSchema_CustomFormatReplacesOpenAPIFormat(t *testing.T) {
 	compiled, err := NewCompiledSchema("custom", schema, options)
 	require.NoError(t, err)
 	assert.NoError(t, compiled.Validate(int64(math.MaxInt64)))
+}
+
+// decodeMemoTestResources returns a root document with two entry points that both reference a
+// second document, mirroring how many operation schemas compile against one rendered spec.
+func decodeMemoTestResources() map[string][]byte {
+	return map[string][]byte{
+		"https://example.com/root.json": []byte(`{
+		  "components": {
+		    "schemas": {
+		      "Pet": {
+		        "type": "object",
+		        "required": ["name"],
+		        "properties": {
+		          "name": { "$ref": "defs.json#/components/schemas/Name" },
+		          "friend": { "$ref": "#/components/schemas/Pet" }
+		        }
+		      },
+		      "Count": { "type": "integer", "minimum": 1 }
+		    }
+		  }
+		}`),
+		"https://example.com/defs.json": []byte(`{
+		  "components": {
+		    "schemas": {
+		      "Name": { "type": "string", "minLength": 2 }
+		    }
+		  }
+		}`),
+	}
+}
+
+// decodeMemoTestSources gives every resource a source document of its own. The compiler only
+// uses a source as an identity, so an empty node is enough.
+func decodeMemoTestSources(resources map[string][]byte) map[string]decodememo.Key {
+	sources := make(map[string]decodememo.Key, len(resources))
+	for name := range resources {
+		sources[name] = decodememo.Key{Source: &yaml.Node{Kind: yaml.DocumentNode}}
+	}
+	return sources
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoDecodesEachResourceOnce(t *testing.T) {
+	resources := decodeMemoTestResources()
+	sources := decodeMemoTestSources(resources)
+	options := config.NewValidationOptions()
+	options.ResourceDecodeMemo = decodememo.New()
+
+	pet, err := NewCompiledSchemaResourcesWithSources(
+		"https://example.com/root.json#/components/schemas/Pet", resources, sources, options, 3.1)
+	require.NoError(t, err)
+
+	// The first compile decoded and memoized every resource.
+	firstDecode := make(map[string]any, len(resources))
+	for name, source := range sources {
+		decoded, found := options.ResourceDecodeMemo.Load(source, 0)
+		require.True(t, found, "resource %q should be memoized", name)
+		firstDecode[name] = decoded
+	}
+
+	count, err := NewCompiledSchemaResourcesWithSources(
+		"https://example.com/root.json#/components/schemas/Count", resources, sources, options, 3.1)
+	require.NoError(t, err)
+
+	// The second compile reused the very same decoded documents.
+	for name, source := range sources {
+		decoded, found := options.ResourceDecodeMemo.Load(source, 0)
+		require.True(t, found)
+		assert.Equal(t,
+			reflect.ValueOf(firstDecode[name]).Pointer(),
+			reflect.ValueOf(decoded).Pointer(),
+			"resource %q should not have been decoded again", name)
+	}
+	assert.Equal(t, len(resources), options.ResourceDecodeMemo.Len())
+
+	// Both entry points validate as they would without a memo.
+	assert.NoError(t, pet.Validate(map[string]any{"name": "Rex", "friend": map[string]any{"name": "Bo"}}))
+	assert.Error(t, pet.Validate(map[string]any{"name": "R"}))
+	assert.Error(t, pet.Validate(map[string]any{"name": "Rex", "friend": map[string]any{}}))
+	assert.NoError(t, count.Validate(json.Number("3")))
+	assert.Error(t, count.Validate(json.Number("0")))
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoIsBoundedBySourcesNotRenderedCopies(t *testing.T) {
+	// A resource cache that misses hands every compile a freshly rendered copy of each document.
+	// The memo must still hold one decoded document per source, not one per copy.
+	sources := decodeMemoTestSources(decodeMemoTestResources())
+	options := config.NewValidationOptions()
+	options.ResourceDecodeMemo = decodememo.New()
+
+	firstDecode := make(map[string]any, len(sources))
+	for i, entry := range []string{"Pet", "Count", "Pet", "Count", "Pet"} {
+		freshCopies := decodeMemoTestResources()
+		_, err := NewCompiledSchemaResourcesWithSources(
+			"https://example.com/root.json#/components/schemas/"+entry, freshCopies, sources, options, 3.1)
+		require.NoError(t, err)
+
+		require.Equal(t, len(sources), options.ResourceDecodeMemo.Len(), "after compile %d", i)
+		for name, source := range sources {
+			decoded, found := options.ResourceDecodeMemo.Load(source, 0)
+			require.True(t, found)
+			if i == 0 {
+				firstDecode[name] = decoded
+				continue
+			}
+			assert.Equal(t,
+				reflect.ValueOf(firstDecode[name]).Pointer(),
+				reflect.ValueOf(decoded).Pointer(),
+				"resource %q should not have been decoded again", name)
+		}
+	}
+}
+
+func TestNewCompiledSchemaResourcesWithSources_PurposesAreSeparate(t *testing.T) {
+	// One document renders differently per purpose, so each purpose gets its own decoded document.
+	const name = "https://example.com/root.json"
+	document := &yaml.Node{Kind: yaml.DocumentNode}
+	options := config.NewValidationOptions()
+	options.ResourceDecodeMemo = decodememo.New()
+
+	for purpose, schema := range map[uint64]string{1: `{"type": "string"}`, 2: `{"type": "integer"}`} {
+		for i := 0; i < 2; i++ {
+			jsch, err := NewCompiledSchemaResourcesWithSources(
+				name,
+				map[string][]byte{name: []byte(schema)},
+				map[string]decodememo.Key{name: {Source: document, Purpose: purpose}},
+				options, 3.1)
+			require.NoError(t, err)
+			assert.Equal(t, purpose == 1, jsch.Validate("text") == nil, "purpose %d", purpose)
+			assert.Equal(t, purpose == 2, jsch.Validate(json.Number("1")) == nil, "purpose %d", purpose)
+		}
+	}
+	assert.Equal(t, 2, options.ResourceDecodeMemo.Len())
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoHitSkipsDecoding(t *testing.T) {
+	// The memoized document deliberately disagrees with the raw bytes: if the compiler
+	// follows the memo, the raw bytes were not decoded again.
+	const name = "https://example.com/root.json"
+	resources := map[string][]byte{name: []byte(`{"type": "string"}`)}
+	sources := decodeMemoTestSources(resources)
+	options := config.NewValidationOptions()
+	options.ResourceDecodeMemo = decodememo.New()
+	options.ResourceDecodeMemo.Store(sources[name], 0, map[string]any{"type": "integer"})
+
+	jsch, err := NewCompiledSchemaResourcesWithSources(name, resources, sources, options, 3.1)
+
+	require.NoError(t, err)
+	assert.NoError(t, jsch.Validate(json.Number("1")))
+	assert.Error(t, jsch.Validate("text"))
+}
+
+func TestNewCompiledSchemaResourcesWithSources_ResourceWithoutSourceIsNotMemoized(t *testing.T) {
+	// Only the root document has a source; the other one has no identity to share by.
+	const root = "https://example.com/root.json"
+	resources := decodeMemoTestResources()
+	sources := map[string]decodememo.Key{root: {Source: &yaml.Node{Kind: yaml.DocumentNode}}}
+	options := config.NewValidationOptions()
+	options.ResourceDecodeMemo = decodememo.New()
+
+	for i := 0; i < 2; i++ {
+		pet, err := NewCompiledSchemaResourcesWithSources(root+"#/components/schemas/Pet", resources, sources, options, 3.1)
+		require.NoError(t, err)
+		assert.NoError(t, pet.Validate(map[string]any{"name": "Rex"}))
+		assert.Error(t, pet.Validate(map[string]any{"name": "R"}))
+	}
+
+	_, found := options.ResourceDecodeMemo.Load(sources[root], 0)
+	assert.True(t, found)
+	assert.Equal(t, 1, options.ResourceDecodeMemo.Len())
+}
+
+func TestNewCompiledSchemaResourcesWithVersion_DoesNotUseMemo(t *testing.T) {
+	// Resources passed as bare bytes have no source, so an installed memo stays empty.
+	resources := decodeMemoTestResources()
+	options := config.NewValidationOptions()
+	options.ResourceDecodeMemo = decodememo.New()
+
+	for i := 0; i < 2; i++ {
+		count, err := NewCompiledSchemaResourcesWithVersion(
+			"https://example.com/root.json#/components/schemas/Count", resources, options, 3.1)
+		require.NoError(t, err)
+		assert.NoError(t, count.Validate(json.Number("2")))
+		assert.Error(t, count.Validate(json.Number("0")))
+	}
+
+	assert.Zero(t, options.ResourceDecodeMemo.Len())
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoLeavesDecodedResourcesUntouched(t *testing.T) {
+	// Decoded documents are shared between compilers, so compiling and validating must only
+	// read them. A compiled schema keeps references into the document for enum, const, default,
+	// examples and example values, so those are the ones a write would go through.
+	const root = "https://example.com/root.json"
+	resources := decodeMemoTestResources()
+	resources["https://example.com/kept.json"] = []byte(`{
+	  "components": {
+	    "schemas": {
+	      "Kind": {
+	        "type": "string",
+	        "enum": ["cat", "dog"],
+	        "default": "cat",
+	        "examples": ["dog"]
+	      },
+	      "Origin": {
+	        "const": { "planet": "earth", "moons": [1] },
+	        "default": { "planet": "earth", "moons": [1] },
+	        "example": { "planet": "earth", "moons": [1] }
+	      },
+	      "Tagged": {
+	        "type": "object",
+	        "properties": {
+	          "kind": { "$ref": "#/components/schemas/Kind" },
+	          "origin": { "$ref": "#/components/schemas/Origin" },
+	          "tags": { "type": "array", "items": { "enum": [["a", "b"], { "nested": true }, 1.5, null] } }
+	        }
+	      }
+	    }
+	  }
+	}`)
+	sources := decodeMemoTestSources(resources)
+	options := config.NewValidationOptions(config.WithScalarCoercion())
+	options.ResourceDecodeMemo = decodememo.New()
+
+	earth := map[string]any{"planet": "earth", "moons": []any{json.Number("1")}}
+	instances := []any{
+		"cat", "bird", json.Number("3"), json.Number("0"), nil, true,
+		earth,
+		map[string]any{"planet": "mars", "moons": []any{}},
+		map[string]any{"name": "Rex", "friend": map[string]any{"name": "Bo"}},
+		map[string]any{"kind": "dog", "origin": earth, "tags": []any{[]any{"a", "b"}, map[string]any{"nested": true}, nil}},
+		map[string]any{"kind": "bird", "origin": map[string]any{}, "tags": []any{json.Number("2")}},
+	}
+
+	for round := 0; round < 2; round++ { // the second round compiles purely from memoized documents
+		for _, entry := range []string{
+			root + "#/components/schemas/Pet",
+			root + "#/components/schemas/Count",
+			"https://example.com/kept.json#/components/schemas/Kind",
+			"https://example.com/kept.json#/components/schemas/Origin",
+			"https://example.com/kept.json#/components/schemas/Tagged",
+		} {
+			jsch, err := NewCompiledSchemaResourcesWithSources(entry, resources, sources, options, 3.1)
+			require.NoError(t, err, entry)
+			for _, instance := range instances {
+				_ = jsch.Validate(instance)
+			}
+		}
+	}
+	require.Equal(t, len(resources), options.ResourceDecodeMemo.Len())
+
+	variant := uint8(schemaPreparationFor(options, 3.1))
+	for name, raw := range resources {
+		memoized, found := options.ResourceDecodeMemo.Load(sources[name], variant)
+		require.True(t, found)
+		fresh, err := jsonschema.UnmarshalJSON(bytes.NewReader(prepareSchemaForVersion(raw, options, 3.1)))
+		require.NoError(t, err)
+		assert.Equal(t, fresh, memoized, "compiling and validating must not modify shared resource %q", name)
+	}
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoMatchesUnmemoizedResult(t *testing.T) {
+	instances := []any{
+		map[string]any{"name": "Rex"},
+		map[string]any{"name": "R"},
+		map[string]any{"name": "Rex", "friend": map[string]any{"name": "Bo"}},
+		map[string]any{"name": "Rex", "friend": map[string]any{"name": 7}},
+		map[string]any{},
+		"not an object",
+	}
+
+	plain, err := NewCompiledSchemaResourcesWithVersion(
+		"https://example.com/root.json#/components/schemas/Pet",
+		decodeMemoTestResources(), config.NewValidationOptions(), 3.1)
+	require.NoError(t, err)
+
+	memoOptions := config.NewValidationOptions()
+	memoOptions.ResourceDecodeMemo = decodememo.New()
+	resources := decodeMemoTestResources()
+	sources := decodeMemoTestSources(resources)
+	var memoized *jsonschema.Schema
+	for i := 0; i < 2; i++ { // the second pass compiles purely from memoized documents
+		memoized, err = NewCompiledSchemaResourcesWithSources(
+			"https://example.com/root.json#/components/schemas/Pet", resources, sources, memoOptions, 3.1)
+		require.NoError(t, err)
+	}
+	require.Equal(t, len(resources), memoOptions.ResourceDecodeMemo.Len())
+
+	for _, instance := range instances {
+		plainErr, memoErr := plain.Validate(instance), memoized.Validate(instance)
+		if plainErr == nil {
+			assert.NoError(t, memoErr, "instance %v", instance)
+			continue
+		}
+		require.Error(t, memoErr, "instance %v", instance)
+		assert.Equal(t, plainErr.Error(), memoErr.Error(), "instance %v", instance)
+	}
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoSeparatesOpenAPIVersions(t *testing.T) {
+	// OpenAPI 3.0 resources are rewritten before decoding (nullable -> type array), 3.1 ones
+	// are not. The same document compiled for both versions must not share a decoded document.
+	const name = "https://example.com/root.json"
+	for _, order := range [][]float32{{3.0, 3.1}, {3.1, 3.0}} {
+		t.Run(fmt.Sprintf("%v", order), func(t *testing.T) {
+			resources := map[string][]byte{name: []byte(`{"type": "string", "nullable": true}`)}
+			sources := decodeMemoTestSources(resources)
+			options := config.NewValidationOptions()
+			options.ResourceDecodeMemo = decodememo.New()
+
+			for _, version := range order {
+				jsch, err := NewCompiledSchemaResourcesWithSources(name, resources, sources, options, version)
+				if version < 3.05 {
+					require.NoError(t, err, "3.0 allows nullable")
+					assert.NoError(t, jsch.Validate(nil), "nullable must have been transformed")
+					assert.NoError(t, jsch.Validate("text"))
+				} else {
+					require.Error(t, err, "3.1 rejects nullable")
+					assert.Contains(t, err.Error(), "nullable")
+				}
+			}
+		})
+	}
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoSeparatesScalarCoercion(t *testing.T) {
+	const name = "https://example.com/root.json"
+	for _, coerceFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("coerceFirst=%v", coerceFirst), func(t *testing.T) {
+			resources := map[string][]byte{name: []byte(`{"type": "boolean"}`)}
+			sources := decodeMemoTestSources(resources)
+			memo := decodememo.New()
+
+			for _, coerce := range []bool{coerceFirst, !coerceFirst} {
+				options := config.NewValidationOptions()
+				if coerce {
+					options = config.NewValidationOptions(config.WithScalarCoercion())
+				}
+				options.ResourceDecodeMemo = memo
+
+				jsch, err := NewCompiledSchemaResourcesWithSources(name, resources, sources, options, 3.1)
+				require.NoError(t, err)
+				assert.NoError(t, jsch.Validate(true))
+				if coerce {
+					assert.NoError(t, jsch.Validate("true"), "coercion accepts a boolean string")
+				} else {
+					assert.Error(t, jsch.Validate("true"), "without coercion a string is not a boolean")
+				}
+			}
+			assert.Equal(t, 2, memo.Len())
+		})
+	}
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoIgnoresOpenAPIFlagsOutsideOpenAPIMode(t *testing.T) {
+	// Outside OpenAPI mode nothing is rewritten, so every version shares one decoded document.
+	const name = "https://example.com/root.json"
+	resources := map[string][]byte{name: []byte(`{"type": "string", "nullable": true}`)}
+	sources := decodeMemoTestSources(resources)
+	options := config.NewValidationOptions(config.WithScalarCoercion())
+	options.OpenAPIMode = false
+	options.ResourceDecodeMemo = decodememo.New()
+
+	for _, version := range []float32{3.0, 3.1} {
+		jsch, err := NewCompiledSchemaResourcesWithSources(name, resources, sources, options, version)
+		require.NoError(t, err)
+		assert.Error(t, jsch.Validate(nil), "nullable is not transformed outside OpenAPI mode")
+	}
+
+	_, found := options.ResourceDecodeMemo.Load(sources[name], 0)
+	assert.True(t, found)
+	assert.Equal(t, 1, options.ResourceDecodeMemo.Len(), "no other variant should be used outside OpenAPI mode")
+}
+
+func TestNewCompiledSchemaResourcesWithSources_MemoDoesNotKeepFailedDecodes(t *testing.T) {
+	const name = "https://example.com/root.json"
+	resources := map[string][]byte{name: []byte(`{`)}
+	sources := decodeMemoTestSources(resources)
+	options := config.NewValidationOptions()
+	options.ResourceDecodeMemo = decodememo.New()
+
+	for i := 0; i < 2; i++ {
+		jsch, err := NewCompiledSchemaResourcesWithSources(name, resources, sources, options, 3.1)
+		assert.Nil(t, jsch)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to unmarshal JSON schema resource")
+	}
+
+	assert.Zero(t, options.ResourceDecodeMemo.Len())
+}
+
+func TestNewCompiledSchemaResourcesWithSources_WithoutMemoOrOptions(t *testing.T) {
+	resources := decodeMemoTestResources()
+	sources := decodeMemoTestSources(resources)
+
+	for _, options := range []*config.ValidationOptions{nil, config.NewValidationOptions()} {
+		jsch, err := NewCompiledSchemaResourcesWithSources(
+			"https://example.com/root.json#/components/schemas/Count", resources, sources, options, 3.1)
+		require.NoError(t, err)
+		assert.NoError(t, jsch.Validate(json.Number("2")))
+		assert.Error(t, jsch.Validate(json.Number("0")))
+	}
+}
+
+func TestSchemaPreparationFor(t *testing.T) {
+	coercion := config.NewValidationOptions(config.WithScalarCoercion())
+	notOpenAPI := config.NewValidationOptions(config.WithScalarCoercion())
+	notOpenAPI.OpenAPIMode = false
+
+	for _, test := range []struct {
+		name     string
+		options  *config.ValidationOptions
+		version  float32
+		expected schemaPreparation
+	}{
+		{"no options", nil, 3.0, 0},
+		{"outside OpenAPI mode", notOpenAPI, 3.0, 0},
+		{"3.1", config.NewValidationOptions(), 3.1, 0},
+		{"3.2", config.NewValidationOptions(), 3.2, 0},
+		{"3.0", config.NewValidationOptions(), 3.0, prepareOpenAPI30Keywords},
+		{"3.1 with coercion", coercion, 3.1, prepareScalarCoercion},
+		{"3.0 with coercion", coercion, 3.0, prepareOpenAPI30Keywords | prepareScalarCoercion},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, schemaPreparationFor(test.options, test.version))
+		})
+	}
+}
+
+func TestSchemaPreparation_Apply(t *testing.T) {
+	schema := []byte(`{"type":"boolean","nullable":true}`)
+
+	// No rewrite hands back the very same bytes.
+	assert.Same(t, &schema[0], &schemaPreparation(0).apply(schema)[0])
+
+	// Each bit applies exactly its own rewrite, and distinct preparations give distinct documents.
+	assert.JSONEq(t, string(transformOpenAPI30Schema(schema)), string(prepareOpenAPI30Keywords.apply(schema)))
+	assert.JSONEq(t, string(transformSchemaForCoercion(schema)), string(prepareScalarCoercion.apply(schema)))
+	assert.JSONEq(t,
+		string(transformSchemaForCoercion(transformOpenAPI30Schema(schema))),
+		string((prepareOpenAPI30Keywords | prepareScalarCoercion).apply(schema)))
+
+	seen := make(map[string]schemaPreparation)
+	for preparation := schemaPreparation(0); preparation < 4; preparation++ {
+		prepared := string(preparation.apply(schema))
+		other, duplicate := seen[prepared]
+		assert.False(t, duplicate, "preparations %d and %d give the same document", other, preparation)
+		seen[prepared] = preparation
+	}
+
+	// prepareSchemaForVersion is the same thing, driven by options and version.
+	options := config.NewValidationOptions(config.WithScalarCoercion())
+	assert.JSONEq(t,
+		string((prepareOpenAPI30Keywords | prepareScalarCoercion).apply(schema)),
+		string(prepareSchemaForVersion(schema, options, 3.0)))
+	assert.Same(t, &schema[0], &prepareSchemaForVersion(schema, nil, 3.0)[0])
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/pb33f/libopenapi-validator/cache"
 	"github.com/pb33f/libopenapi-validator/content"
+	"github.com/pb33f/libopenapi-validator/internal/decodememo"
 	"github.com/pb33f/libopenapi-validator/radix"
 	"github.com/pb33f/libopenapi-validator/router"
 )
@@ -79,6 +80,7 @@ type ValidationOptions struct {
 	Formats                       map[string]func(v any) error
 	SchemaCache                   cache.SchemaCache         // Optional cache for compiled schemas
 	SchemaResourceCache           cache.SchemaResourceCache // Optional cache for rendered document-level schema resources
+	ResourceDecodeMemo            *decodememo.Memo          // Internal: decoded document-level resources, installed by NewValidator while it warms the schema cache and removed afterwards.
 	PathTree                      radix.PathLookup          // O(k) path lookup via radix tree (built automatically)
 	Router                        router.Router             // Shared immutable request router, when constructed by the high-level validator.
 	pathTreeDisabled              bool                      // Internal: true if radix tree auto-build was disabled via DisablePathTree
@@ -167,6 +169,7 @@ func (o *ValidationOptions) Release() {
 	o.Formats = nil
 	o.SchemaCache = nil
 	o.SchemaResourceCache = nil
+	o.ResourceDecodeMemo = nil
 	o.PathTree = nil
 	o.Router = nil
 	o.Logger = nil

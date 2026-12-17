@@ -16,6 +16,7 @@ import (
 	"github.com/pb33f/jsonschema/v6"
 
 	"github.com/pb33f/libopenapi-validator/config"
+	"github.com/pb33f/libopenapi-validator/internal/decodememo"
 	"github.com/pb33f/libopenapi-validator/openapi_vocabulary"
 )
 
@@ -141,6 +142,20 @@ func NewCompiledSchemaResourcesWithVersion(
 	options *config.ValidationOptions,
 	version float32,
 ) (*jsonschema.Schema, error) {
+	return NewCompiledSchemaResourcesWithSources(name, resources, nil, options, version)
+}
+
+// NewCompiledSchemaResourcesWithSources compiles a schema from named JSON Schema resources and
+// says what each resource was rendered from. It is for use inside this module: while a validator
+// warms its schema cache, a resource with a source is decoded once for the whole warm-up. A
+// resource without a source is decoded every time, as NewCompiledSchemaResourcesWithVersion does.
+func NewCompiledSchemaResourcesWithSources(
+	name string,
+	resources map[string][]byte,
+	sources map[string]decodememo.Key,
+	options *config.ValidationOptions,
+	version float32,
+) (*jsonschema.Schema, error) {
 	compiler := NewCompilerWithOptions(options)
 	compiler.UseLoader(NewCompilerLoader())
 	configureOpenAPICompiler(compiler, options, version)
@@ -152,8 +167,7 @@ func NewCompiledSchemaResourcesWithVersion(
 	sort.Strings(resourceNames)
 
 	for _, resourceName := range resourceNames {
-		preparedSchema := prepareSchemaForVersion(resources[resourceName], options, version)
-		decodedSchema, err := jsonschema.UnmarshalJSON(bytes.NewReader(preparedSchema))
+		decodedSchema, err := decodeSchemaResource(resources[resourceName], sources[resourceName], options, version)
 		if err != nil {
 			return nil, fmt.Errorf("failed to unmarshal JSON schema resource %q: %w", resourceName, err)
 		}
@@ -169,6 +183,32 @@ func NewCompiledSchemaResourcesWithVersion(
 	}
 
 	return jsch, nil
+}
+
+// decodeSchemaResource prepares and decodes one document-level resource. When a decode memo is
+// installed and the resource has a source, the decoded value is reused for every later resource
+// rendered from that source. The compiler only reads decoded resources.
+func decodeSchemaResource(
+	raw []byte,
+	source decodememo.Key,
+	options *config.ValidationOptions,
+	version float32,
+) (any, error) {
+	var memo *decodememo.Memo
+	if options != nil {
+		memo = options.ResourceDecodeMemo
+	}
+	// The preparation is the memo variant: documents rewritten differently are never shared.
+	preparation := schemaPreparationFor(options, version)
+	if decoded, ok := memo.Load(source, uint8(preparation)); ok {
+		return decoded, nil
+	}
+	decoded, err := jsonschema.UnmarshalJSON(bytes.NewReader(preparation.apply(raw)))
+	if err != nil {
+		return nil, err
+	}
+	memo.Store(source, uint8(preparation), decoded)
+	return decoded, nil
 }
 
 func configureOpenAPICompiler(compiler *jsonschema.Compiler, options *config.ValidationOptions, version float32) {
@@ -191,18 +231,43 @@ func configureOpenAPICompiler(compiler *jsonschema.Compiler, options *config.Val
 }
 
 func prepareSchemaForVersion(jsonSchema []byte, options *config.ValidationOptions, version float32) []byte {
+	return schemaPreparationFor(options, version).apply(jsonSchema)
+}
+
+// schemaPreparation is the set of rewrites a schema goes through before it is decoded.
+// Every rewrite that changes the decoded document must be a bit here: the value is also the
+// decode memo variant, which keeps documents that were rewritten differently apart.
+type schemaPreparation uint8
+
+const (
+	prepareOpenAPI30Keywords schemaPreparation = 1 << iota // transformOpenAPI30Schema
+	prepareScalarCoercion                                  // transformSchemaForCoercion
+)
+
+// schemaPreparationFor returns the rewrites that apply to a schema for these options and version.
+func schemaPreparationFor(options *config.ValidationOptions, version float32) schemaPreparation {
 	if options == nil || !options.OpenAPIMode {
-		return jsonSchema
+		return 0
 	}
 
+	var preparation schemaPreparation
 	if version < 3.05 {
+		preparation |= prepareOpenAPI30Keywords
+	}
+	if options.AllowScalarCoercion {
+		preparation |= prepareScalarCoercion
+	}
+	return preparation
+}
+
+// apply rewrites jsonSchema, or returns it as it is when there is nothing to rewrite.
+func (p schemaPreparation) apply(jsonSchema []byte) []byte {
+	if p&prepareOpenAPI30Keywords != 0 {
 		jsonSchema = transformOpenAPI30Schema(jsonSchema)
 	}
-
-	if options.AllowScalarCoercion {
+	if p&prepareScalarCoercion != 0 {
 		jsonSchema = transformSchemaForCoercion(jsonSchema)
 	}
-
 	return jsonSchema
 }
 

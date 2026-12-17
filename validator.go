@@ -18,6 +18,7 @@ import (
 	"github.com/pb33f/libopenapi-validator/errors"
 	"github.com/pb33f/libopenapi-validator/helpers"
 	"github.com/pb33f/libopenapi-validator/internal/bodycodec"
+	"github.com/pb33f/libopenapi-validator/internal/decodememo"
 	"github.com/pb33f/libopenapi-validator/internal/requeststate"
 	"github.com/pb33f/libopenapi-validator/parameters"
 	"github.com/pb33f/libopenapi-validator/paths"
@@ -580,6 +581,14 @@ func warmSchemaCaches(
 
 	schemaCache := options.SchemaCache
 	version := helpers.VersionToFloat(doc.Version)
+
+	// Many schemas compile against the same document resource. Decode each resource once
+	// for the whole warm-up instead of once per schema, and drop the decoded documents
+	// again when warming is done. The memo is keyed on the source document, so it holds
+	// one decoded document per resource whether or not the rendered bytes are cached.
+	// It is always a new one: nothing invalidates its entries, so it must not be reused.
+	options.ResourceDecodeMemo = decodememo.New()
+	defer func() { options.ResourceDecodeMemo = nil }()
 
 	// Walk through all paths and operations
 	for pathPair := doc.Paths.PathItems.First(); pathPair != nil; pathPair = pathPair.Next() {

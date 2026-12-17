@@ -1340,3 +1340,80 @@ components:
 	assert.Nil(t, idx)
 	assert.Empty(t, pointer)
 }
+
+func TestBuildSchemaDocumentResources_RecordsResourceSources(t *testing.T) {
+	tempDir := t.TempDir()
+	rootPath := filepath.Join(tempDir, "openapi.yaml")
+	require.NoError(t, os.WriteFile(rootPath, []byte(`openapi: 3.1.0
+info:
+  title: Test
+  version: 1.0.0
+components:
+  schemas:
+    Root:
+      $ref: './models.yaml#/components/schemas/Child'`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "models.yaml"), []byte(`components:
+  schemas:
+    Child:
+      type: string`), 0o600))
+
+	docConfig := datamodel.NewDocumentConfiguration()
+	docConfig.AllowFileReferences = true
+	docConfig.BasePath = tempDir
+	docConfig.SpecFilePath = rootPath
+	docConfig.FileFilter = []string{"openapi.yaml", "models.yaml"}
+
+	rootSpec, err := os.ReadFile(rootPath)
+	require.NoError(t, err)
+	doc, err := libopenapi.NewDocumentWithConfiguration(rootSpec, docConfig)
+	require.NoError(t, err)
+	model, errs := doc.BuildV3Model()
+	require.Empty(t, errs)
+	schema := model.Model.Components.Schemas.GetOrZero("Root").Schema()
+
+	for _, purpose := range []SchemaValidationPurpose{SchemaValidationPurposeGeneric, SchemaValidationPurposeRequestBody} {
+		// The resource cache keeps the document every entry was rendered from.
+		resourceCache := validatorcache.NewDefaultSchemaResourceCache()
+		cached, err := buildSchemaDocumentResources(schema, purpose, resourceCache)
+		require.NoError(t, err)
+		require.NotNil(t, cached)
+
+		var documents []*yaml.Node
+		resourceCache.Range(func(_ string, entry *validatorcache.SchemaResourceCacheEntry) bool {
+			documents = append(documents, entry.SourceRootNode)
+			return true
+		})
+		require.Len(t, documents, 2, "the schema spans two documents")
+		require.NotSame(t, documents[0], documents[1])
+
+		// Rendered bytes differ between an uncached and a cached build; the sources must not.
+		uncached, err := buildSchemaDocumentResources(schema, purpose, nil)
+		require.NoError(t, err)
+		require.NotNil(t, uncached)
+
+		for _, resourceSet := range []*schemaDocumentResourceSet{cached, uncached} {
+			require.Len(t, resourceSet.resources, len(documents))
+			require.Len(t, resourceSet.resourceSources, len(documents))
+
+			var sources []*yaml.Node
+			for name := range resourceSet.resources {
+				source, recorded := resourceSet.resourceSources[name]
+				require.True(t, recorded, "resource %q has no source", name)
+				assert.Equal(t, uint64(purpose), source.Purpose)
+				sources = append(sources, source.Source)
+			}
+			assert.ElementsMatch(t, documents, sources)
+		}
+	}
+}
+
+func TestSchemaDocumentResourceSet_AddDocumentWithoutDocument(t *testing.T) {
+	resourceSet := &schemaDocumentResourceSet{resources: make(map[string][]byte)}
+
+	rendered, err := resourceSet.addDocument("https://example.com/nil.json", nil, SchemaValidationPurposeGeneric, nil)
+
+	require.NoError(t, err)
+	assert.Nil(t, rendered)
+	assert.Empty(t, resourceSet.resources)
+	assert.Empty(t, resourceSet.resourceSources, "nothing was rendered, so there is no source to record")
+}

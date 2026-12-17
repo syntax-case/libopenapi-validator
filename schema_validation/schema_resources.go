@@ -20,6 +20,7 @@ import (
 	"github.com/pb33f/libopenapi-validator/cache"
 	"github.com/pb33f/libopenapi-validator/config"
 	"github.com/pb33f/libopenapi-validator/helpers"
+	"github.com/pb33f/libopenapi-validator/internal/decodememo"
 )
 
 const syntheticSchemaResourceBase = "https://libopenapi-validator.local/schema/"
@@ -43,10 +44,11 @@ type CompiledValidationSchema struct {
 
 // schemaDocumentResourceSet is the in-memory set of JSON Schema resources passed to jsonschema.
 type schemaDocumentResourceSet struct {
-	resources     map[string][]byte
-	resourceNodes map[string]*yaml.Node
-	entryName     string
-	entryNode     *yaml.Node
+	resources       map[string][]byte
+	resourceNodes   map[string]*yaml.Node
+	resourceSources map[string]decodememo.Key // what each resource was rendered from
+	entryName       string
+	entryNode       *yaml.Node
 }
 
 // schemaResourceBuildState tracks resource identity and recursion guards while walking reachable refs.
@@ -90,9 +92,10 @@ func CompileSchemaForValidation(
 		return compileSingleValidationSchema(schema, rendered, options, version)
 	}
 
-	compiled, compileErr := helpers.NewCompiledSchemaResourcesWithVersion(
+	compiled, compileErr := helpers.NewCompiledSchemaResourcesWithSources(
 		resourceSet.entryName,
 		resourceSet.resources,
+		resourceSet.resourceSources,
 		options,
 		version,
 	)
@@ -315,14 +318,7 @@ func buildSchemaDocumentResources(
 		resources:     make(map[string][]byte),
 		resourceNodes: make(map[string]*yaml.Node),
 	}
-	rootRendered, err := addSchemaDocumentResource(
-		resourceSet.resources,
-		resourceSet.resourceNodes,
-		rootResourceName,
-		schemaIndex.GetRootNode(),
-		purpose,
-		resourceCache,
-	)
+	rootRendered, err := resourceSet.addDocument(rootResourceName, schemaIndex.GetRootNode(), purpose, resourceCache)
 	if err != nil {
 		return nil, err
 	}
@@ -381,14 +377,7 @@ func addReachableSchemaResources(
 			state.seenRefs[refKey] = struct{}{}
 
 			if _, exists := resourceSet.resources[resourceName]; !exists {
-				if _, err := addSchemaDocumentResource(
-					resourceSet.resources,
-					resourceSet.resourceNodes,
-					resourceName,
-					foundIndex.GetRootNode(),
-					purpose,
-					resourceCache,
-				); err != nil {
+				if _, err := resourceSet.addDocument(resourceName, foundIndex.GetRootNode(), purpose, resourceCache); err != nil {
 					return err
 				}
 			}
@@ -422,6 +411,26 @@ func ensureSchemaResourceName(state *schemaResourceBuildState, schemaIndex *inde
 	resourceName := resourceNameForIndex(schemaIndex, fallback)
 	state.resourceNames[schemaIndex] = resourceName
 	return resourceName
+}
+
+// addDocument renders and registers the document rooted at rootNode, and records that document
+// as the resource's source. The source is the same identity the resource cache keys on, so a
+// decode memo can reuse the decoded document whether or not the rendered bytes came from a cache.
+func (s *schemaDocumentResourceSet) addDocument(
+	resourceName string,
+	rootNode *yaml.Node,
+	purpose SchemaValidationPurpose,
+	resourceCache cache.SchemaResourceCache,
+) (*RenderedValidationSchema, error) {
+	rendered, err := addSchemaDocumentResource(s.resources, s.resourceNodes, resourceName, rootNode, purpose, resourceCache)
+	if err != nil || rendered == nil {
+		return rendered, err
+	}
+	if s.resourceSources == nil {
+		s.resourceSources = make(map[string]decodememo.Key)
+	}
+	s.resourceSources[resourceName] = decodememo.Key{Source: rootNode, Purpose: uint64(purpose)}
+	return rendered, nil
 }
 
 // addSchemaDocumentResource renders and registers a document-level JSON Schema resource.
